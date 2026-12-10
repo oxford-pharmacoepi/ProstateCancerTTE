@@ -466,7 +466,7 @@ hr_summary <- function(survival_data, outcome, covariates = NULL,
   max_time <- max(survival_data$time)
   times_to_eval <- times_to_eval[times_to_eval<=max_time]
   adjustment_label <- if (is.null(covariates) || length(covariates) == 0L) "unadjusted" else "adjusted"
-  rhs <- c("treatment", covariates)
+  rhs <- c("treatment", if (length(covariates) > 0) paste0("`", covariates, "`"))
 
 
   survival_data <- survival_data |> dplyr::filter(time > 0)
@@ -538,6 +538,7 @@ hr_summary <- function(survival_data, outcome, covariates = NULL,
         ), by = "variable" )|>
 
       dplyr::mutate(
+        variable = gsub("`", "", variable),
         time_window     = lbl,
         adjustment      = adjustment_label,
         covariates_used = paste(covariates, collapse = "&"),
@@ -592,7 +593,7 @@ austin_ard_summary <- function(
   abs_risk_c <- 1 - s_ctl
   RD_point  <- abs_risk_t - abs_risk_c
 
-  rhs <- c("treatment", covariates)
+  rhs <- c("treatment", if (length(covariates) > 0) paste0("`", covariates, "`"))
   cox_formula <- stats::as.formula(
     paste("survival::Surv(time, status) ~", paste(rhs, collapse = " + "))
   )
@@ -891,6 +892,7 @@ bindResults <- function(result, cdmName, cohort_name) {
 
 
 cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
+  adt_codelist <- omopgenerics::importCodelist(path = here::here("..", "Codelist", "InclusionCriteria", "adt_or_antiandrogens.csv"))
   len <- cdm[[cohort_name]] |> dplyr::tally()|> dplyr::pull()
   if(len==0){
     return(omopgenerics::emptySummarisedResult())
@@ -902,7 +904,8 @@ cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
   result <- list()
   result[["count"]] <- CohortCharacteristics::summariseCohortCount(cdm[[cohort_name]])
 
-  result[["characteristics"]] <- CohortCharacteristics::summariseCharacteristics(cdm[[cohort_name]], cohortIntersectFlag = list(
+  result[["characteristics"]] <- CohortCharacteristics::summariseCharacteristics(cdm[[cohort_name]],
+                                                                                 cohortIntersectFlag = list(
     "Conditions any time prior" = list(
       targetCohortTable = "conditions", window = c(-Inf, -1)
 
@@ -910,6 +913,12 @@ cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
 
     "Medications in the prior year" = list(
       targetCohortTable = "medications", window = c(-365, -1)
+    )
+  ),
+  conceptIntersectFlag = list(
+    "ADT or antiandrogens in the year prior" = list(
+      conceptSet = adt_codelist,
+      window = c(-365, -1)
     )
   ),
   conceptIntersectCount = list(
