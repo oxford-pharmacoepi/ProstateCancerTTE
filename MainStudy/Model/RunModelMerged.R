@@ -258,7 +258,7 @@ for (cohort_name in cohort) {
   cdm_a[[merged_matched_cohort_name]] <- omopgenerics::newCohortTable(table = cdm_a[[merged_matched_cohort_name]])
 
 
-  result[["characterisation_matched_cohort"]] <- mergedCohortCharacterisation(cdm_g = cdm_g, cdm_a = cdm_a, cohort_name = merged_matched_cohort_name)
+  result[[paste0("characterisation_matched_", cohort_name)]] <- mergedCohortCharacterisation(cdm_g = cdm_g, cdm_a = cdm_a, cohort_name = merged_matched_cohort_name)
 
 
   ### Outcome model ----
