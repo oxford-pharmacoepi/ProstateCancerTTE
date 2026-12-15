@@ -466,7 +466,7 @@ hr_summary <- function(survival_data, outcome, covariates = NULL,
   max_time <- max(survival_data$time)
   times_to_eval <- times_to_eval[times_to_eval<=max_time]
   adjustment_label <- if (is.null(covariates) || length(covariates) == 0L) "unadjusted" else "adjusted"
-  rhs <- c("treatment", covariates)
+  rhs <- c("treatment", if (length(covariates) > 0) paste0("`", covariates, "`"))
 
 
   survival_data <- survival_data |> dplyr::filter(time > 0)
@@ -538,6 +538,7 @@ hr_summary <- function(survival_data, outcome, covariates = NULL,
         ), by = "variable" )|>
 
       dplyr::mutate(
+        variable = gsub("`", "", variable),
         time_window     = lbl,
         adjustment      = adjustment_label,
         covariates_used = paste(covariates, collapse = "&"),
@@ -559,19 +560,30 @@ austin_ard_summary <- function(
     n_boot           = 100
 ) {
   set.seed(42)
-
+  lv <- c(control_level, treated_level)
+  survival_data <- survival_data |>
+    dplyr::mutate(
+      treatment = factor(.data$treatment, levels = lv),
+      dplyr::across(dplyr::all_of(covariates), \(v) if (is.character(v)) factor(v) else v)
+    )
   max_time <- max(survival_data$time)
   times_to_eval <- c(times_to_eval[times_to_eval<=max_time], max_time) |> unique()
+  K <- length(times_to_eval)
 
   adjustment_label <- if (is.null(covariates) || length(covariates) == 0L) "unadjusted" else "adjusted"
 
-
-  if (all(survival_data$status |> unique() == 0L)){
-    return(  NULL)
+  # No events or no fitted model: nothing can be estimated
+  if (is.null(fit) || all(survival_data$status == 0L)) {
+    omopgenerics::logMessage(
+      paste0("Skipping austin_ard_summary for ", outcome, " (", adjustment_label,
+             "): no events or Cox model failed")
+    )
+    return(tibble::tibble())
   }
+
   # Counterfactual datasets
-  trt_df <- dplyr::mutate(survival_data, treatment = treated_level)
-  ctl_df <- dplyr::mutate(survival_data, treatment = control_level)
+  trt_df <- dplyr::mutate(survival_data, treatment = factor(treated_level, levels = lv))
+  ctl_df <- dplyr::mutate(survival_data, treatment = factor(control_level, levels = lv))
 
   # Point estimates via Austin method
   s_trt  <- rowMeans(summary(survival::survfit(fit, newdata = trt_df), times = times_to_eval, extend = TRUE)$surv)
@@ -581,21 +593,15 @@ austin_ard_summary <- function(
   abs_risk_c <- 1 - s_ctl
   RD_point  <- abs_risk_t - abs_risk_c
 
-  rhs <- c("treatment", covariates)
+  rhs <- c("treatment", if (length(covariates) > 0) paste0("`", covariates, "`"))
   cox_formula <- stats::as.formula(
     paste("survival::Surv(time, status) ~", paste(rhs, collapse = " + "))
   )
 
-  # --- boot package approach ---
   pair_ids <- unique(survival_data$pair_id)
-  n_pairs  <- length(pair_ids)
-  K <- length(times_to_eval)
 
-  # boot() requires a statistic function with signature: f(data, indices)
-  # Here 'data' is the vector of pair_ids, and 'indices' are the resampled positions
+  # boot() statistic: f(data, indices); 'data' is the vector of pair_ids
   boot_statistic <- function(pairs_vec, indices) {
-
-    sampled_pairs <- pairs_vec[indices]
 
     sampled_pairs <- pairs_vec[indices]
 
@@ -605,36 +611,40 @@ austin_ard_summary <- function(
       rows
     }))
 
-
-    boot_formula <- stats::update(cox_formula, . ~ . + cluster(pair_id))
+    # give the formula this function's environment so boot_data is visible
+    boot_formula <- cox_formula
+    environment(boot_formula) <- environment()
 
     boot_fit <- tryCatch(
-      survival::coxph(boot_formula, data = boot_data, na.action = stats::na.exclude,
-                      ties = "efron", x = TRUE),
+      survival::coxph(boot_formula, data = boot_data, cluster = pair_id,
+                      na.action = stats::na.exclude, ties = "efron",
+                      x = TRUE, y = TRUE),
       error = function(e) {
         message("Bootstrap iteration failed at coxph(): ", conditionMessage(e))
         NULL
       }
     )
 
-    if (is.null(boot_fit)) return(rep(NA_real_, length(times_to_eval)))
+    if (is.null(boot_fit)) return(rep(NA_real_, K))
 
-    b_trt <- dplyr::mutate(boot_data, treatment = treated_level)
-    b_ctl <- dplyr::mutate(boot_data, treatment = control_level)
+    b_trt <- dplyr::mutate(boot_data, treatment = factor(treated_level, levels = lv))
+    b_ctl <- dplyr::mutate(boot_data, treatment = factor(control_level, levels = lv))
 
     tryCatch({
       s_t <- rowMeans(summary(survival::survfit(boot_fit, newdata = b_trt),
                               times = times_to_eval, extend = TRUE)$surv)
       s_c <- rowMeans(summary(survival::survfit(boot_fit, newdata = b_ctl),
                               times = times_to_eval, extend = TRUE)$surv)
-
-      ar_t <- 1 - s_t
-      ar_c <- 1 - s_c
-      rd   <- ar_t - ar_c
-      rd
+      (1 - s_t) - (1 - s_c)
     }, error = function(e) {
       message("Bootstrap iteration failed at survfit(): ", conditionMessage(e))
-      rep(NA_real_, length(times_to_eval))
+      message("  levels per column: ",
+              paste(names(boot_data),
+                    sapply(boot_data, function(v) if (is.factor(v)) nlevels(v) else NA),
+                    collapse = ", "))
+      message("  fit xlevels: ",
+              paste(names(boot_fit$xlevels), sapply(boot_fit$xlevels, length), collapse = ", "))
+      rep(NA_real_, K)
     })
   }
 
@@ -644,19 +654,15 @@ austin_ard_summary <- function(
     R         = n_boot
   )
 
-  boot_out
-
-
-  t_RD  <- boot_out$t[, 1:K,          drop = FALSE]
-
-
+  t_RD <- boot_out$t[, 1:K, drop = FALSE]
   ci <- function(mat, p) apply(mat, 2, quantile, probs = p, na.rm = TRUE)
 
-  lower_RD  <- ci(t_RD,  0.025)
-  upper_RD  <- ci(t_RD,  0.975)
+  lower_RD <- ci(t_RD, 0.025)
+  upper_RD <- ci(t_RD, 0.975)
 
   labels <- as.character(times_to_eval)
-  labels[K]<- "overall"
+  labels[K] <- "overall"
+
   # Assemble output
   tibble::tibble(
     time             = labels,
@@ -669,7 +675,7 @@ austin_ard_summary <- function(
     abs_risk_control = abs_risk_c,
     # Risk Difference
     RD               = RD_point,
-    se_RD            = (upper_RD  - lower_RD)  / (2 * 1.96),
+    se_RD            = (upper_RD - lower_RD) / (2 * 1.96),
     lower_RD         = lower_RD,
     upper_RD         = upper_RD,
 
@@ -683,11 +689,9 @@ austin_ard_summary <- function(
   ) |>
     dplyr::arrange(time)
 }
-
 survival_summary <- function(
     survival_data,
     outcome,
-    covariates = NULL,
     risk_times = NULL
 ) {
 
@@ -697,7 +701,7 @@ survival_summary <- function(
   }
 
 
-  group_cols <- c("treatment", covariates)
+  group_cols <- c("treatment")
   if (length(group_cols) == 1L) {
     df <- survival_data |> dplyr::mutate(group = as.factor(.data[[group_cols]]))
   } else {
@@ -732,12 +736,8 @@ survival_summary <- function(
     survival = s$surv,
     lower_survival = s$lower,
     upper_survival = s$upper,
-    treatment = treatment_vec
-  ) |>
-    dplyr::mutate(
-      outcome = outcome,
-      adjustment = if (is.null(covariates) || length(covariates) == 0L) "unadjusted" else "adjusted",
-      covariates_used = paste(covariates, collapse = "&")
+    treatment = treatment_vec,
+    outcome = outcome
     )
 
   # Compute number_subjects at each risk time per treatment exactly like original
@@ -769,16 +769,35 @@ outcomeModel <- function(survival_data, outcome, covariates = NULL, risk_times =
       reason = dplyr::if_else(.data$status == 0L, .data$censor_reason, "outcome"),
       pair_id = as.factor(pair_id)
     ) |>
-    dplyr::select("treatment", "status","pair_id", "time","reason", dplyr::any_of(covariates))
-  hrs = hr_summary(x, outcome, covariates)
+    dplyr::select("treatment", "status", "pair_id", "time", "reason", dplyr::any_of(covariates))
+
+  # 1. Everything without covariates
+  hrs_null <- hr_summary(x, outcome, covariates = NULL)
+
+  hr_results <- hrs_null$summary
+  austin_results <- austin_ard_summary(
+    survival_data = x, outcome = outcome, covariates = NULL, fit = hrs_null$fitOverall
+  )
+
+  # 2. hr_summary and austin_ard_summary again, with covariates (only if supplied)
+  if (length(covariates) > 0) {
+    hrs_cov <- hr_summary(x, outcome, covariates = covariates)
+
+    hr_results <- dplyr::bind_rows(hr_results, hrs_cov$summary)
+    austin_results <- dplyr::bind_rows(
+      austin_results,
+      austin_ard_summary(
+        survival_data = x, outcome = outcome, covariates = covariates, fit = hrs_cov$fitOverall
+      )
+    )
+  }
+
   list(
-    events_summary   = events_summary(x, outcome, covariates),
-    followup_summary = followup_summary(x, outcome, covariates),
-    hr_summary       = hrs$summary,
-    survival_summary = survival_summary(
-      survival_data = x, outcome = outcome, covariates = covariates, risk_times = risk_times
-    ),
-    austin_ard_summary = austin_ard_summary(survival_data = x, outcome = outcome, covariates = covariates, fit = hrs$fitOverall)
+    events_summary     = events_summary(x, outcome),
+    followup_summary   = followup_summary(x, outcome),
+    hr_summary         = hr_results,
+    survival_summary   = survival_summary(x, outcome, risk_times = risk_times),
+    austin_ard_summary = austin_results
   )
 }
 
@@ -821,16 +840,16 @@ bindResults <- function(result, cdmName, cohort_name) {
 
   )
   strata <- list(
-    "hr_summary" = "outcome",
+    "hr_summary" = c("outcome","adjustment"),
     "survival_summary" = "outcome",
     "events_summary" = "outcome",
     "followup_summary" = "outcome",
-    "austin_ard_summary" = "outcome"
+    "austin_ard_summary" = c("outcome","adjustment")
 
   )
   additional <- list(
     "hr_summary" = c("time_window", "covariates_used"),
-    "survival_summary" = c("time", "covariates_used"),
+    "survival_summary" = c("time"),
     "events_summary" = character(0),
     "followup_summary" = "reason",
     "austin_ard_summary" = c("time", "covariates_used","control_arm")
@@ -873,6 +892,7 @@ bindResults <- function(result, cdmName, cohort_name) {
 
 
 cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
+  adt_codelist <- omopgenerics::importCodelist(path = here::here("..", "Codelist", "InclusionCriteria", "adt_or_antiandrogens.csv"))
   len <- cdm[[cohort_name]] |> dplyr::tally()|> dplyr::pull()
   if(len==0){
     return(omopgenerics::emptySummarisedResult())
@@ -884,7 +904,8 @@ cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
   result <- list()
   result[["count"]] <- CohortCharacteristics::summariseCohortCount(cdm[[cohort_name]])
 
-  result[["characteristics"]] <- CohortCharacteristics::summariseCharacteristics(cdm[[cohort_name]], cohortIntersectFlag = list(
+  result[["characteristics"]] <- CohortCharacteristics::summariseCharacteristics(cdm[[cohort_name]],
+                                                                                 cohortIntersectFlag = list(
     "Conditions any time prior" = list(
       targetCohortTable = "conditions", window = c(-Inf, -1)
 
@@ -892,6 +913,12 @@ cohortCharacterisation <- function(cdm, cohort_name, largeScale = TRUE) {
 
     "Medications in the prior year" = list(
       targetCohortTable = "medications", window = c(-365, -1)
+    )
+  ),
+  conceptIntersectFlag = list(
+    "ADT or antiandrogens in the year prior" = list(
+      conceptSet = adt_codelist,
+      window = c(-365, -1)
     )
   ),
   conceptIntersectCount = list(
